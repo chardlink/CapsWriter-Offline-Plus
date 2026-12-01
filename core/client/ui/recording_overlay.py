@@ -317,6 +317,7 @@ class RecordingOverlay:
         self._stop_hover = False
         self._stop_pressed = False
         self._hover_t = 0.0
+        self._rim_phase = 0.0
         self._old_wndproc = None
         self._old_child_wndproc = None
         self._wndproc_ref = _WNDPROC(self._wndproc)
@@ -947,13 +948,14 @@ class RecordingOverlay:
             self._set_clickable(False)
             user32.ShowWindow(self.hwnd, 0)
         elif self._clickable and self.visible and self.phase == 'recording':
-            # 实时校验鼠标悬停状态并丝滑插值 hover_t，营造流体玻璃反馈
+            # 实时校验鼠标悬停状态并丝滑插值 hover_t；外圈流光保持恒定优雅匀速旋转，不随音量突变闪烁
             lx, ly = self._local_cursor_pos()
             self._stop_hover = self._hit_stop_btn(lx, ly)
             target_h = 1.0 if self._stop_hover else 0.0
             self._hover_t += (target_h - self._hover_t) * (1.0 - math.exp(-dt * 16.0))
             if abs(target_h - self._hover_t) < 0.01:
                 self._hover_t = target_h
+            self._rim_phase = (self._rim_phase + dt * 1.9) % (2.0 * math.pi)
 
     # ---------------------------------------------------- 绘制
     def _theme_colors(self, now):
@@ -1009,17 +1011,16 @@ class RecordingOverlay:
         pw, ph, pad = self.pill_w, self.pill_h, self.pill_pad
         bw, bh = self._pill_box_w, self._pill_box_h
         ht = _clamp(getattr(self, '_hover_t', 1.0 if self._stop_hover else 0.0))
-        breath = 0.5 + 0.5 * math.sin(now * 3.8)
-        energy = max(self.lvl, 0.18 + 0.16 * breath)
+        breath = 0.5 + 0.5 * math.sin(now * 2.4)
 
         out = Image.new('RGBA', (bw, bh), (0, 0, 0, 0))
 
-        # 1. 外围柔和霓虹流光（常态青紫随声波微亮，悬停过渡为紫粉珊瑚柔光）
-        g_idle_k = (0.45 + 0.55 * energy) * (1.0 - ht * 0.7)
+        # 1. 外围柔和霓虹流光（恒定轻呼吸，不随音量剧烈闪烁；悬停平滑过渡为紫粉珊瑚柔光）
+        g_idle_k = (0.54 + 0.14 * breath) * (1.0 - ht * 0.7)
         if g_idle_k > 0.01:
             out.alpha_composite(_scale_alpha(self._pill_glow_idle, g_idle_k))
         if ht > 0.01:
-            out.alpha_composite(_scale_alpha(self._pill_glow_hover, ht * (0.8 + 0.2 * energy)))
+            out.alpha_composite(_scale_alpha(self._pill_glow_hover, ht * 0.92))
 
         # 2. 同心流体毛玻璃本体（随 hover_t 丝滑混合）
         if ht <= 0.01:
@@ -1030,13 +1031,12 @@ class RecordingOverlay:
             glass = Image.blend(self._pill_glass_idle, self._pill_glass_hover, ht)
         out.alpha_composite(glass)
 
-        # 3. 流动科幻能量光带边框（双光束沿同心胶囊边缘丝滑环绕流动）
-        speed = 2.4 + 1.2 * ht + 1.0 * self.lvl
-        phase = self._pill_angle - now * speed
+        # 3. 流动科幻能量光带边框（无论讲话与否均保持恒定匀速丝滑环绕，彻底消除相位跳变闪烁）
+        phase = self._pill_angle - getattr(self, '_rim_phase', (now * 1.9) % (2.0 * math.pi))
         beam1 = np.power(0.5 + 0.5 * np.cos(phase), 3.2)
         beam2 = np.power(0.5 + 0.5 * np.cos(phase + math.pi), 4.0) * 0.65
-        base_rim = 0.28 + 0.28 * ht + 0.15 * energy
-        rim_intensity = np.clip(base_rim + (0.72 + 0.25 * ht) * (beam1 + beam2), 0.0, 1.0)
+        base_rim = 0.30 + 0.28 * ht
+        rim_intensity = np.clip(base_rim + (0.68 + 0.22 * ht) * (beam1 + beam2), 0.0, 1.0)
 
         col_l = _mix(c1, (167, 139, 250), ht * 0.55)
         col_r = _mix(c2, (251, 113, 133), 0.45 + 0.55 * ht)
