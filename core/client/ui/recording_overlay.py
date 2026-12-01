@@ -38,9 +38,9 @@ THEMES = {
     'error': ((251, 113, 133), (249, 115, 22)),
 }
 
-# 悬浮球免按住录音态：底部字幕条右侧「点击停止」按钮配色（与悬浮球录音态完全一致）
-STOP_BTN_COLORS = ((251, 113, 133), (225, 29, 72))
-STOP_RING_C2 = (236, 72, 153)
+# 悬浮球免按住录音态：底部字幕条右侧「流光声波停止胶囊」配色
+STOP_BTN_COLORS = ((251, 113, 133), (236, 72, 153))
+STOP_RING_C2 = (139, 92, 246)
 
 GWL_EXSTYLE = -20
 GWLP_WNDPROC = -4
@@ -49,6 +49,12 @@ WS_EX_LAYERED = 0x80000
 WS_EX_TOOLWINDOW = 0x80
 WS_EX_TOPMOST = 0x8
 WS_EX_NOACTIVATE = 0x08000000
+
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
 
 WM_SETCURSOR = 0x0020
 WM_MOUSEACTIVATE = 0x0021
@@ -153,6 +159,8 @@ user32.DefWindowProcW.restype = ctypes.c_ssize_t
 user32.DefWindowProcW.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
+user32.ClientToScreen.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.POINT)]
+user32.ClientToScreen.restype = wintypes.BOOL
 user32.LoadCursorW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 user32.LoadCursorW.restype = ctypes.c_void_p
 user32.SetCursor.argtypes = [ctypes.c_void_p]
@@ -291,7 +299,8 @@ class RecordingOverlay:
         self.root.update_idletasks()
         self.root.deiconify()
         self.root.update_idletasks()
-        self.hwnd = user32.GetParent(self.root.winfo_id())
+        self.child_hwnd = self.root.winfo_id()
+        self.hwnd = user32.GetParent(self.child_hwnd)
         style = user32.GetWindowLongW(self.hwnd, -20)
         # 先清除 Tk 预设的 WS_EX_LAYERED（它绑定了 SetLayeredWindowAttributes 模式），
         # 再重新开启，使窗口进入支持 UpdateLayeredWindow 的逐像素 Alpha 模式。
@@ -301,17 +310,25 @@ class RecordingOverlay:
                               style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST)
         user32.ShowWindow(self.hwnd, 0)
 
-        # 子类化顶层窗口过程：仅在悬浮球免按住模式下响应右侧「停止」按钮点击，且绝不抢占原活动窗口焦点
+        # 同时子类化顶层窗口 (self.hwnd) 与 Tk 子客户区窗口 (self.child_hwnd)：
+        # Windows 实际鼠标命中会落到 TkChild (child_hwnd)，同时拦截两者才能确保真机点击 100% 生效且绝不抢占原活动窗口焦点
         self._clickable = False
         self._stop_cb = None
         self._stop_hover = False
         self._stop_pressed = False
+        self._hover_t = 0.0
         self._old_wndproc = None
+        self._old_child_wndproc = None
         self._wndproc_ref = _WNDPROC(self._wndproc)
+        self._child_wndproc_ref = _WNDPROC(self._child_wndproc)
         try:
             self._old_wndproc = _set_wndproc_fn(
                 self.hwnd, GWLP_WNDPROC, ctypes.cast(self._wndproc_ref, ctypes.c_void_p)
             )
+            if self.child_hwnd and self.child_hwnd != self.hwnd:
+                self._old_child_wndproc = _set_wndproc_fn(
+                    self.child_hwnd, GWLP_WNDPROC, ctypes.cast(self._child_wndproc_ref, ctypes.c_void_p)
+                )
         except Exception:
             logger.exception('注册 RecordingOverlay 窗口消息钩子失败')
 
@@ -330,6 +347,11 @@ class RecordingOverlay:
         self.last_tick = time.monotonic()
         self.root.after(15, self._tick)
         self.root.mainloop()
+        if self._old_child_wndproc and self.child_hwnd:
+            try:
+                _set_wndproc_fn(self.child_hwnd, GWLP_WNDPROC, self._old_child_wndproc)
+            except Exception:
+                pass
         if self._old_wndproc and self.hwnd:
             try:
                 _set_wndproc_fn(self.hwnd, GWLP_WNDPROC, self._old_wndproc)
@@ -347,6 +369,7 @@ class RecordingOverlay:
         if not clickable:
             self._stop_hover = False
             self._stop_pressed = False
+            self._hover_t = 0.0
         if not getattr(self, 'hwnd', None):
             return
         ex = user32.GetWindowLongW(self.hwnd, GWL_EXSTYLE)
@@ -356,42 +379,64 @@ class RecordingOverlay:
             new_ex = ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
         if new_ex != ex:
             user32.SetWindowLongW(self.hwnd, GWL_EXSTYLE, new_ex)
+            user32.SetWindowPos(
+                self.hwnd, None, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
 
-    def _hit_stop_btn(self, lx: int, ly: int) -> bool:
-        """判断窗口局部坐标 (lx, ly) 是否落在右侧「停止」按钮点击热区内"""
+    def _local_cursor_pos(self, hwnd=None, lparam=None):
+        """将鼠标事件或当前指针坐标精准换算为顶层窗口局部坐标（对父/子 HWND 完全一致）"""
+        if hwnd is not None and lparam is not None:
+            pt = wintypes.POINT(
+                ctypes.c_short(lparam & 0xFFFF).value,
+                ctypes.c_short((lparam >> 16) & 0xFFFF).value,
+            )
+            if user32.ClientToScreen(hwnd, ctypes.byref(pt)):
+                return int(pt.x - self.pos_x), int(pt.y - self.pos_y)
+        pt = wintypes.POINT()
+        if user32.GetCursorPos(ctypes.byref(pt)):
+            return int(pt.x - self.pos_x), int(pt.y - self.pos_y)
+        return -9999, -9999
+
+    def _hit_stop_btn(self, lx: int, ly: int, extra_pad: float = 4.0) -> bool:
+        """判断窗口局部坐标 (lx, ly) 是否落在右侧「流光停止胶囊」点击热区内"""
         if not (self._stop_cb is not None and self.phase == 'recording'):
             return False
-        return math.hypot(lx - self.stop_cx, ly - self.stop_cy) <= self.stop_hit_r
+        pad = extra_pad * self.s
+        x0, y0, x1, y1 = self.pill_rect
+        return (x0 - pad) <= lx <= (x1 + pad) and (y0 - pad) <= ly <= (y1 + pad)
 
     def _trigger_stop_cb(self):
-        """点击右侧「停止」按钮后立即结束录音并恢复点击穿透"""
+        """点击右侧「流光停止胶囊」后立即结束录音并恢复点击穿透"""
         cb = self._stop_cb
         self._stop_cb = None
         self._stop_hover = False
         self._stop_pressed = False
+        self._hover_t = 0.0
         self._set_clickable(False)
         if cb:
             threading.Thread(target=cb, daemon=True).start()
 
-    def _wndproc(self, hwnd, msg, wparam, lparam):
+    def _handle_mouse_msg(self, hwnd, msg, wparam, lparam):
         if msg == WM_MOUSEACTIVATE:
             # 关键：点击停止按钮时绝不激活窗口，保持原输入框光标焦点
             return MA_NOACTIVATE
 
         if msg == WM_SETCURSOR and self._clickable:
-            cur_id = IDC_HAND if self._stop_hover else IDC_ARROW
+            lx, ly = self._local_cursor_pos()
+            over = self._hit_stop_btn(lx, ly)
+            self._stop_hover = over
+            cur_id = IDC_HAND if over else IDC_ARROW
             user32.SetCursor(user32.LoadCursorW(None, ctypes.c_void_p(cur_id)))
             return 1
 
         if msg == WM_MOUSEMOVE and self._clickable:
-            lx = ctypes.c_short(lparam & 0xFFFF).value
-            ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+            lx, ly = self._local_cursor_pos(hwnd, lparam)
             self._stop_hover = self._hit_stop_btn(lx, ly)
             return 0
 
         if msg == WM_LBUTTONDOWN and self._clickable:
-            lx = ctypes.c_short(lparam & 0xFFFF).value
-            ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+            lx, ly = self._local_cursor_pos(hwnd, lparam)
             if self._hit_stop_btn(lx, ly):
                 self._stop_pressed = True
                 self._stop_hover = True
@@ -402,18 +447,35 @@ class RecordingOverlay:
             if self._stop_pressed:
                 self._stop_pressed = False
                 user32.ReleaseCapture()
-                lx = ctypes.c_short(lparam & 0xFFFF).value
-                ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+                lx, ly = self._local_cursor_pos(hwnd, lparam)
                 # 稍微放宽松手判定容差，防止轻微手抖导致点击无效
-                if math.hypot(lx - self.stop_cx, ly - self.stop_cy) <= (self.stop_hit_r + 8 * self.s):
+                if self._hit_stop_btn(lx, ly, extra_pad=12.0):
+                    self._trigger_stop_cb()
+            else:
+                # 兜底：若某些环境下按下消息未命中捕获但松手精准落在停止胶囊内，也立即响应
+                lx, ly = self._local_cursor_pos(hwnd, lparam)
+                if self._hit_stop_btn(lx, ly):
                     self._trigger_stop_cb()
             return 0
 
         if msg == WM_CAPTURECHANGED:
             self._stop_pressed = False
+        return None
 
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        res = self._handle_mouse_msg(hwnd, msg, wparam, lparam)
+        if res is not None:
+            return res
         if self._old_wndproc:
             return user32.CallWindowProcW(self._old_wndproc, hwnd, msg, wparam, lparam)
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _child_wndproc(self, hwnd, msg, wparam, lparam):
+        res = self._handle_mouse_msg(hwnd, msg, wparam, lparam)
+        if res is not None:
+            return res
+        if self._old_child_wndproc:
+            return user32.CallWindowProcW(self._old_child_wndproc, hwnd, msg, wparam, lparam)
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     # ---------------------------------------------------- 资源预渲染
@@ -424,7 +486,7 @@ class RecordingOverlay:
         self.m = int(30 * s)                      # 光晕外边距
         self.cap_h = int(62 * s)
         self.orb_box = self.cap_h                 # 左侧圆形图标区
-        self.bars_w = int(70 * s)
+        self.bars_w = int(104 * s)                # 右侧声波 / 流光停止胶囊区
         self.text_w = int(self.font.getlength('国') * VISIBLE_CHARS)
         self.cap_w = self.orb_box + int(4 * s) + self.text_w + int(12 * s) + self.bars_w
         self.win_w = self.cap_w + 2 * self.m
@@ -432,17 +494,28 @@ class RecordingOverlay:
         self.text_x = self.m + self.orb_box + int(4 * s)
         self.tpad = int(14 * s)
         self.orb_r = 19 * s
-        # 右侧「停止」按钮几何中心（与左侧麦克风球完全左右镜像对称）
-        self.stop_box_x = self.m + self.cap_w - self.orb_box
-        self.stop_cx = self.stop_box_x + self.orb_box / 2.0
-        self.stop_cy = self.m + self.cap_h / 2.0
-        self.stop_hit_r = self.orb_r + 6 * s
+
+        # 右侧「流光声波停止胶囊」同心几何（与外层 62*s 胶囊保持精确 12*s 同心圆角留白）
+        self.pill_h = int(round(38 * s))
+        self.pill_w = int(round(88 * s))
+        self.pill_pad = int(round(10 * s))
+        self.pill_margin = (self.cap_h - self.pill_h) // 2
+        self.pill_x0 = self.m + self.cap_w - self.pill_margin - self.pill_w
+        self.pill_y0 = self.m + self.pill_margin
+        self.pill_rect = (
+            self.pill_x0,
+            self.pill_y0,
+            self.pill_x0 + self.pill_w,
+            self.pill_y0 + self.pill_h,
+        )
+        self.stop_cx = (self.pill_rect[0] + self.pill_rect[2]) / 2.0
+        self.stop_cy = (self.pill_rect[1] + self.pill_rect[3]) / 2.0
 
         self.capsule_mask = self._capsule_mask(4)
         self.body = self._make_body()
         self.glows = {k: self._make_glow(*v) for k, v in THEMES.items()}
         self.orbs = {k: self._make_orb(k) for k in THEMES}
-        self.stop_orb = self._make_stop_orb()
+        self._build_stop_pill_assets()
 
         fade_w = int(40 * s)
         w = self.text_w + 2 * self.tpad
@@ -542,48 +615,112 @@ class RecordingOverlay:
                                 radius=lw / 2, fill=white)
         return img.resize((self.orb_box, self.orb_box), Image.LANCZOS)
 
-    def _make_stop_orb(self):
-        """预渲染右侧 3D 绯红发光「停止」按钮（与左侧麦克风球同源光学高光着色）"""
+    def _build_stop_pill_assets(self):
+        """预渲染右侧「流光声波停止胶囊」的同心玻璃底、旋转流光边框蒙版与发光停止图标"""
         s, ss = self.s, 4
-        box = self.orb_box * ss
-        r = self.orb_r * ss
-        c = box / 2.0
-        c1, c2 = STOP_BTN_COLORS
+        pw, ph, pad = self.pill_w, self.pill_h, self.pill_pad
+        bw, bh = pw + pad * 2, ph + pad * 2
+        self._pill_box_w, self._pill_box_h = bw, bh
 
-        yy, xx = np.mgrid[0:box, 0:box].astype(np.float32)
-        t = np.clip(((xx - c + r) + (yy - c + r)) / (4 * r), 0, 1)[..., None]
-        rgb = np.asarray(c1, np.float32) * (1 - t) + np.asarray(c2, np.float32) * t
-        arr = np.zeros((box, box, 4), np.uint8)
-        arr[..., :3] = rgb.astype(np.uint8)
-        mask = Image.new('L', (box, box), 0)
-        ImageDraw.Draw(mask).ellipse((c - r, c - r, c + r, c + r), fill=255)
-        arr[..., 3] = np.asarray(mask)
-        img = Image.fromarray(arr, 'RGBA')
+        # 1. 胶囊本体蒙版（带外发光留白）
+        big_m = Image.new('L', (bw * ss, bh * ss), 0)
+        ImageDraw.Draw(big_m).rounded_rectangle(
+            (pad * ss, pad * ss, (pad + pw) * ss - 1, (pad + ph) * ss - 1),
+            radius=(ph * ss) // 2,
+            fill=255,
+        )
+        pill_mask = big_m.resize((bw, bh), Image.LANCZOS)
 
-        # 顶部弧形玻璃高光
-        hl = Image.new('RGBA', (box, box), (255, 255, 255, 0))
-        hm = Image.new('L', (box, box), 0)
-        ImageDraw.Draw(hm).ellipse((c - r * 0.72, c - r * 0.92, c + r * 0.72, c - r * 0.05),
-                                   fill=52)
-        hl.putalpha(ImageChops.multiply(hm.filter(ImageFilter.GaussianBlur(r * 0.12)), mask))
-        img = Image.alpha_composite(img, hl)
+        # 2. 顶部曲面玻璃反光层
+        g = np.zeros((bh, 1), np.float32)
+        ys = np.arange(bh)
+        g[:, 0] = np.clip(1.0 - (ys - pad) / max(1.0, ph * 0.56), 0.0, 1.0) ** 1.6 * 30.0
+        sheen_a = ImageChops.multiply(
+            Image.fromarray(np.broadcast_to(g, (bh, bw)).astype(np.uint8), 'L'),
+            pill_mask,
+        )
 
-        # 中心圆角正方形停止图标 (⏹) + 柔和内发光
-        glyph_big = Image.new('RGBA', (box, box), (0, 0, 0, 0))
-        d = ImageDraw.Draw(glyph_big)
-        half = r * 0.36
-        rad = r * 0.115
-        d.rounded_rectangle((c - half, c - half, c + half, c + half),
-                            radius=int(round(rad)), fill=(255, 255, 255, 255))
+        # 常态深空流体玻璃底
+        glass_idle = Image.new('RGBA', (bw, bh), (20, 26, 46, 0))
+        glass_idle.putalpha(ImageChops.multiply(pill_mask, Image.new('L', (bw, bh), 118)))
+        sheen_img = Image.new('RGBA', (bw, bh), (255, 255, 255, 0))
+        sheen_img.putalpha(sheen_a)
+        self._pill_glass_idle = Image.alpha_composite(glass_idle, sheen_img)
 
-        orb_small = img.resize((self.orb_box, self.orb_box), Image.LANCZOS)
-        glyph_small = glyph_big.resize((self.orb_box, self.orb_box), Image.LANCZOS)
-        glow_a = glyph_small.getchannel('A').filter(ImageFilter.GaussianBlur(2.0 * s))
-        glow_a = glow_a.point(lambda v: int(v * 0.42))
-        glyph_glow = Image.new('RGBA', (self.orb_box, self.orb_box), (255, 255, 255, 0))
-        glyph_glow.putalpha(glow_a)
-        orb_small = Image.alpha_composite(orb_small, glyph_glow)
-        return Image.alpha_composite(orb_small, glyph_small)
+        # 悬停态霓虹珊瑚-紫玻璃底（平滑过渡）
+        hover_grad = _hgrad(bw, bh, (139, 92, 246), (251, 113, 133))
+        hover_grad.putalpha(ImageChops.multiply(pill_mask, Image.new('L', (bw, bh), 68)))
+        glass_hover = Image.alpha_composite(self._pill_glass_idle, hover_grad)
+        sheen_hi = Image.new('RGBA', (bw, bh), (255, 255, 255, 0))
+        sheen_hi.putalpha(sheen_a.point(lambda v: min(255, int(v * 1.35))))
+        self._pill_glass_hover = Image.alpha_composite(glass_hover, sheen_hi)
+
+        # 3. 外围柔和霓虹微光（纯彩渐变 + 高斯模糊，零灰边）
+        spread = pill_mask.filter(ImageFilter.GaussianBlur(6.5 * s))
+        outer_only = pill_mask.point(lambda v: 255 - int(v * 0.82))
+        glow_alpha = ImageChops.multiply(spread, outer_only)
+        g_idle = _hgrad(bw, bh, (56, 189, 248), (139, 92, 246))
+        g_idle.putalpha(glow_alpha.point(lambda v: int(v * 0.75)))
+        self._pill_glow_idle = g_idle
+        g_hover = _hgrad(bw, bh, (139, 92, 246), (251, 113, 133))
+        g_hover.putalpha(glow_alpha.point(lambda v: min(255, int(v * 1.45))))
+        self._pill_glow_hover = g_hover
+
+        # 4. 流动能量边框蒙版 + 预计算极角场（支持每帧 <0.2ms 丝滑旋转流光）
+        big_b = Image.new('L', (bw * ss, bh * ss), 0)
+        ImageDraw.Draw(big_b).rounded_rectangle(
+            (pad * ss, pad * ss, (pad + pw) * ss - 1, (pad + ph) * ss - 1),
+            radius=(ph * ss) // 2,
+            outline=255,
+            width=max(ss, int(round(1.45 * s * ss))),
+        )
+        border_mask = big_b.resize((bw, bh), Image.LANCZOS)
+        self._pill_border_a = np.asarray(border_mask, dtype=np.float32) / 255.0
+        yy, xx = np.mgrid[0:bh, 0:bw].astype(np.float32)
+        cx, cy = bw / 2.0, bh / 2.0
+        self._pill_angle = np.arctan2((yy - cy) * (pw / max(1.0, float(ph))), xx - cx)
+        self._pill_t_x = np.clip((xx - pad) / max(1.0, float(pw)), 0.0, 1.0)[..., None]
+
+        # 5. 右侧精雕科幻发光停止方块 (⏹)：常态珊瑚流光 / 悬停璀璨珠光白
+        def _make_stop_glyph(core_c1, core_c2, bloom_col, bloom_boost):
+            gsz = int(round(32 * s))
+            G = gsz * ss
+            gc = G / 2.0
+            half = 5.6 * s * ss
+            rad = 2.9 * s * ss
+            g_mask = Image.new('L', (G, G), 0)
+            ImageDraw.Draw(g_mask).rounded_rectangle(
+                (gc - half, gc - half, gc + half, gc + half),
+                radius=int(round(rad)),
+                fill=255,
+            )
+            gy, gx = np.mgrid[0:G, 0:G].astype(np.float32)
+            gt = np.clip(((gx - gc + half) + (gy - gc + half)) / max(1.0, 4.0 * half), 0.0, 1.0)[..., None]
+            rgb = np.asarray(core_c1, np.float32) * (1.0 - gt) + np.asarray(core_c2, np.float32) * gt
+            arr = np.zeros((G, G, 4), np.uint8)
+            arr[..., :3] = rgb.astype(np.uint8)
+            arr[..., 3] = np.asarray(g_mask)
+            sq = Image.fromarray(arr, 'RGBA')
+            # 顶部微小高光提升晶体质感
+            hl_m = Image.new('L', (G, G), 0)
+            ImageDraw.Draw(hl_m).rounded_rectangle(
+                (gc - half * 0.85, gc - half * 0.88, gc + half * 0.85, gc - half * 0.1),
+                radius=int(round(rad * 0.7)),
+                fill=72,
+            )
+            hl = Image.new('RGBA', (G, G), (255, 255, 255, 0))
+            hl.putalpha(ImageChops.multiply(hl_m.filter(ImageFilter.GaussianBlur(half * 0.15)), g_mask))
+            sq = Image.alpha_composite(sq, hl).resize((gsz, gsz), Image.LANCZOS)
+
+            # 柔和霓虹光晕
+            bloom_a = sq.getchannel('A').filter(ImageFilter.GaussianBlur(4.2 * s))
+            bloom_a = bloom_a.point(lambda v: min(255, int(v * bloom_boost)))
+            bloom = Image.new('RGBA', (gsz, gsz), bloom_col + (0,))
+            bloom.putalpha(bloom_a)
+            return Image.alpha_composite(bloom, sq)
+
+        self._stop_glyph_idle = _make_stop_glyph((255, 130, 154), (244, 63, 94), (251, 113, 133), 1.15)
+        self._stop_glyph_hover = _make_stop_glyph((255, 255, 255), (255, 224, 232), (251, 113, 133), 1.65)
 
     # ---------------------------------------------------- 状态
     def _reset_session(self, session):
@@ -810,10 +947,13 @@ class RecordingOverlay:
             self._set_clickable(False)
             user32.ShowWindow(self.hwnd, 0)
         elif self._clickable and self.visible and self.phase == 'recording':
-            # 实时校验鼠标是否离开停止按钮区域（防止鼠标快速滑出窗口时残留 hover 高亮）
-            pt = wintypes.POINT()
-            if user32.GetCursorPos(ctypes.byref(pt)):
-                self._stop_hover = self._hit_stop_btn(int(pt.x - self.pos_x), int(pt.y - self.pos_y))
+            # 实时校验鼠标悬停状态并丝滑插值 hover_t，营造流体玻璃反馈
+            lx, ly = self._local_cursor_pos()
+            self._stop_hover = self._hit_stop_btn(lx, ly)
+            target_h = 1.0 if self._stop_hover else 0.0
+            self._hover_t += (target_h - self._hover_t) * (1.0 - math.exp(-dt * 16.0))
+            if abs(target_h - self._hover_t) < 0.01:
+                self._hover_t = target_h
 
     # ---------------------------------------------------- 绘制
     def _theme_colors(self, now):
@@ -850,7 +990,10 @@ class RecordingOverlay:
         frame.alpha_composite(self.body)
         frame.alpha_composite(self._render_orb(now, t, c1, c2), (self.m, self.m))
         if self.phase == 'recording' and self._stop_cb is not None:
-            frame.alpha_composite(self._render_stop_btn(now), (self.stop_box_x, self.m))
+            frame.alpha_composite(
+                self._render_stop_pill(now, c1, c2),
+                (self.pill_x0 - self.pill_pad, self.pill_y0 - self.pill_pad),
+            )
         else:
             frame.alpha_composite(self._render_bars(now, c1, c2),
                                   (self.m + self.cap_w - self.bars_w, self.m))
@@ -858,67 +1001,116 @@ class RecordingOverlay:
                               (self.text_x - self.tpad, self.m))
         return frame
 
-    def _render_stop_btn(self, now):
-        """绘制悬浮球免按住模式下右侧可点击的 3D 绯红「停止」按钮（含声波呼吸光晕、脉冲环与悬停反馈）"""
-        ss, s = 3, self.s
-        box = self.orb_box
-        c, r = box * ss / 2.0, self.orb_r * ss
-        c1, _ = STOP_BTN_COLORS
-        c2 = STOP_RING_C2
-        breath = 0.5 + 0.5 * math.sin(now * 4.2)
-        energy = max(self.lvl, 0.28 + 0.32 * breath)
+    def _render_stop_pill(self, now, c1, c2):
+        """绘制悬浮球免按住模式下右侧「科幻流光声波停止胶囊」：
+        保留实时语音律动声波 + 旋转流光同心毛玻璃边框 + 精雕发光停止键 (⏹)
+        """
+        s, ss = self.s, 3
+        pw, ph, pad = self.pill_w, self.pill_h, self.pill_pad
+        bw, bh = self._pill_box_w, self._pill_box_h
+        ht = _clamp(getattr(self, '_hover_t', 1.0 if self._stop_hover else 0.0))
+        breath = 0.5 + 0.5 * math.sin(now * 3.8)
+        energy = max(self.lvl, 0.18 + 0.16 * breath)
 
-        halo = Image.new('RGBA', (box * ss, box * ss), (0, 0, 0, 0))
-        d = ImageDraw.Draw(halo)
+        out = Image.new('RGBA', (bw, bh), (0, 0, 0, 0))
 
-        # 1. 随音量与悬停响应的内光晕
-        rr = r + ((4.5 if self._stop_hover else 2.2) + 6.0 * energy) * s * ss
-        alpha_h = int((95 if self._stop_hover else 45) + 90 * energy)
-        d.ellipse((c - rr, c - rr, c + rr, c + rr), fill=c1 + (min(210, alpha_h),))
+        # 1. 外围柔和霓虹流光（常态青紫随声波微亮，悬停过渡为紫粉珊瑚柔光）
+        g_idle_k = (0.45 + 0.55 * energy) * (1.0 - ht * 0.7)
+        if g_idle_k > 0.01:
+            out.alpha_composite(_scale_alpha(self._pill_glow_idle, g_idle_k))
+        if ht > 0.01:
+            out.alpha_composite(_scale_alpha(self._pill_glow_hover, ht * (0.8 + 0.2 * energy)))
 
-        # 2. 周期性柔和扩散水波纹
-        ph = (now % 1.6) / 1.6
-        rip_r = r + ph * 10.5 * s * ss
-        rip_a = int((210 if self._stop_hover else 155) * (1.0 - ph))
-        if rip_a > 6:
-            d.ellipse(
-                (c - rip_r, c - rip_r, c + rip_r, c + rip_r),
-                outline=c2 + (rip_a,),
-                width=max(1, int(1.6 * s * ss)),
-            )
-
-        # 3. 鼠标悬停时叠加清晰亮白珊瑚光环，明确提示“点击即可停止”
-        if self._stop_hover:
-            ring_r = r + 2.6 * s * ss
-            d.ellipse(
-                (c - ring_r, c - ring_r, c + ring_r, c + ring_r),
-                outline=(255, 225, 232, 230),
-                width=max(2, int(1.8 * s * ss)),
-            )
-
-        halo = halo.resize((box, box), Image.LANCZOS)
-
-        # 4. 3D 绯红核心球（按压微缩 / 悬停微放大 / 随声波轻微呼吸）
-        orb = self.stop_orb
-        if self._stop_pressed:
-            k = 0.91
-        elif self._stop_hover:
-            k = 1.07
+        # 2. 同心流体毛玻璃本体（随 hover_t 丝滑混合）
+        if ht <= 0.01:
+            glass = self._pill_glass_idle
+        elif ht >= 0.99:
+            glass = self._pill_glass_hover
         else:
-            k = 1.0 + 0.045 * energy
-        if abs(k - 1.0) > 0.005:
-            size = int(round(box * k)) | 1
-            big = orb.resize((size, size), Image.BICUBIC)
-            off = (box - size) // 2
-            scaled = Image.new('RGBA', (box, box), (0, 0, 0, 0))
-            if off < 0:
-                scaled.alpha_composite(big.crop((-off, -off, -off + box, -off + box)), (0, 0))
-            else:
-                scaled.alpha_composite(big, (off, off))
-            orb = scaled
+            glass = Image.blend(self._pill_glass_idle, self._pill_glass_hover, ht)
+        out.alpha_composite(glass)
 
-        halo.alpha_composite(orb)
-        return halo
+        # 3. 流动科幻能量光带边框（双光束沿同心胶囊边缘丝滑环绕流动）
+        speed = 2.4 + 1.2 * ht + 1.0 * self.lvl
+        phase = self._pill_angle - now * speed
+        beam1 = np.power(0.5 + 0.5 * np.cos(phase), 3.2)
+        beam2 = np.power(0.5 + 0.5 * np.cos(phase + math.pi), 4.0) * 0.65
+        base_rim = 0.28 + 0.28 * ht + 0.15 * energy
+        rim_intensity = np.clip(base_rim + (0.72 + 0.25 * ht) * (beam1 + beam2), 0.0, 1.0)
+
+        col_l = _mix(c1, (167, 139, 250), ht * 0.55)
+        col_r = _mix(c2, (251, 113, 133), 0.45 + 0.55 * ht)
+        t_x = self._pill_t_x
+        rgb = np.asarray(col_l, np.float32) * (1.0 - t_x) + np.asarray(col_r, np.float32) * t_x
+        # 光束波峰处叠加丝滑亮白高光，增强科幻流动质感
+        peak = np.clip((beam1 - 0.55) / 0.45, 0.0, 1.0)[..., None] * (0.45 + 0.35 * ht)
+        rgb = rgb * (1.0 - peak) + 255.0 * peak
+        rim_arr = np.empty((bh, bw, 4), np.uint8)
+        rim_arr[..., :3] = np.clip(rgb, 0, 255).astype(np.uint8)
+        rim_arr[..., 3] = np.clip(self._pill_border_a * rim_intensity * 255.0, 0, 255).astype(np.uint8)
+        out.alpha_composite(Image.fromarray(rim_arr, 'RGBA'))
+
+        # 4. 胶囊内部左半区：4 柱实时声波律动条（保留随语音音调/音量起伏的科技律动）
+        n_bars = 4
+        weights = (0.65, 1.0, 0.88, 0.6)
+        for i in range(n_bars):
+            jitter = 0.62 + 0.38 * math.sin(now * (7.2 + i * 1.4) + i * 1.65)
+            v = _clamp(
+                self.lvl * weights[i] * jitter * 1.35
+                + 0.09 * (0.5 + 0.5 * math.sin(now * 3.4 + i * 1.1))
+            )
+            self.bars[i] += (v - self.bars[i]) * 0.36
+
+        bar_layer = Image.new('RGBA', (bw * ss, bh * ss), (0, 0, 0, 0))
+        bd = ImageDraw.Draw(bar_layer)
+        bar_w = 3.2 * s
+        bar_gap = 3.6 * s
+        min_h, max_h = 4.2 * s, 20.5 * s
+        bx0 = pad + 14.5 * s
+        cy = bh / 2.0
+        bc1 = _mix(c1, (251, 113, 133), ht * 0.65)
+        bc2 = _mix(c2, (236, 72, 153), ht * 0.75)
+        for i in range(n_bars):
+            bh_i = min_h + (max_h - min_h) * self.bars[i]
+            x = bx0 + i * (bar_w + bar_gap)
+            col = _mix(bc1, bc2, i / max(1, n_bars - 1)) + (245,)
+            bd.rounded_rectangle(
+                (x * ss, (cy - bh_i / 2.0) * ss, (x + bar_w) * ss, (cy + bh_i / 2.0) * ss),
+                radius=bar_w * ss / 2.0,
+                fill=col,
+            )
+
+        # 中间极细毛玻璃光分隔线
+        div_x = pad + 47.0 * s
+        div_h = 15.0 * s
+        bd.rounded_rectangle(
+            (div_x * ss, (cy - div_h / 2.0) * ss, (div_x + 1.0 * s) * ss, (cy + div_h / 2.0) * ss),
+            radius=0.5 * s * ss,
+            fill=(255, 255, 255, int(36 + 34 * ht)),
+        )
+        bars_small = bar_layer.resize((bw, bh), Image.LANCZOS)
+        # 给律动声波加一层柔和微光
+        bg_a = bars_small.getchannel('A').filter(ImageFilter.GaussianBlur(2.6 * s)).point(lambda v: int(v * 0.52))
+        bars_glow = Image.new('RGBA', (bw, bh), _mix(bc1, bc2, 0.5) + (0,))
+        bars_glow.putalpha(bg_a)
+        out.alpha_composite(bars_glow)
+        out.alpha_composite(bars_small)
+
+        # 5. 胶囊内部右半区：精雕发光科幻停止图标 (⏹) + 呼吸脉冲微缩放
+        glyph = self._stop_glyph_idle if ht <= 0.01 else (
+            self._stop_glyph_hover if ht >= 0.99 else Image.blend(self._stop_glyph_idle, self._stop_glyph_hover, ht)
+        )
+        scale_k = 0.86 if self._stop_pressed else (1.0 + 0.11 * ht + 0.04 * breath * (1.0 - ht))
+        gw, gh = glyph.size
+        if abs(scale_k - 1.0) > 0.008:
+            ngw = max(4, int(round(gw * scale_k)))
+            ngh = max(4, int(round(gh * scale_k)))
+            glyph = glyph.resize((ngw, ngh), Image.BICUBIC)
+            gw, gh = ngw, ngh
+        gx = int(round(pad + pw - 21.0 * s - gw / 2.0))
+        gy = int(round(cy - gh / 2.0))
+        out.alpha_composite(glyph, (gx, gy))
+        return out
 
     def _render_orb(self, now, t, c1, c2):
         ss, s = 3, self.s
@@ -978,7 +1170,7 @@ class RecordingOverlay:
         img = Image.new('RGBA', (self.bars_w * ss, self.cap_h * ss), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
         total = n * bw + (n - 1) * gap
-        x0 = (self.bars_w - 22 * s - total) / 2 + 4 * s
+        x0 = self.bars_w - 24 * s - total
         cy = self.cap_h / 2
         for i, v in enumerate(self.bars):
             h = min_h + (max_h - min_h) * v
