@@ -38,6 +38,32 @@ THEMES = {
     'error': ((251, 113, 133), (249, 115, 22)),
 }
 
+# 悬浮球免按住录音态：底部字幕条右侧「点击停止」按钮配色（与悬浮球录音态完全一致）
+STOP_BTN_COLORS = ((251, 113, 133), (225, 29, 72))
+STOP_RING_C2 = (236, 72, 153)
+
+GWL_EXSTYLE = -20
+GWLP_WNDPROC = -4
+WS_EX_TRANSPARENT = 0x20
+WS_EX_LAYERED = 0x80000
+WS_EX_TOOLWINDOW = 0x80
+WS_EX_TOPMOST = 0x8
+WS_EX_NOACTIVATE = 0x08000000
+
+WM_SETCURSOR = 0x0020
+WM_MOUSEACTIVATE = 0x0021
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_CAPTURECHANGED = 0x0215
+MA_NOACTIVATE = 3
+IDC_HAND = 32649
+IDC_ARROW = 32512
+
+_WNDPROC = ctypes.WINFUNCTYPE(
+    ctypes.c_ssize_t, ctypes.c_void_p, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t
+)
+
 
 def _clamp(v, lo=0.0, hi=1.0):
     return lo if v < lo else hi if v > hi else v
@@ -112,6 +138,29 @@ user32.GetParent.restype = ctypes.c_void_p
 user32.GetParent.argtypes = [ctypes.c_void_p]
 user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
 user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+if ctypes.sizeof(ctypes.c_void_p) == 8:
+    user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+    user32.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    _set_wndproc_fn = user32.SetWindowLongPtrW
+else:
+    user32.SetWindowLongW.restype = ctypes.c_void_p
+    _set_wndproc_fn = user32.SetWindowLongW
+user32.CallWindowProcW.restype = ctypes.c_ssize_t
+user32.CallWindowProcW.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t
+]
+user32.DefWindowProcW.restype = ctypes.c_ssize_t
+user32.DefWindowProcW.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+user32.GetCursorPos.restype = wintypes.BOOL
+user32.LoadCursorW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+user32.LoadCursorW.restype = ctypes.c_void_p
+user32.SetCursor.argtypes = [ctypes.c_void_p]
+user32.SetCursor.restype = ctypes.c_void_p
+user32.SetCapture.argtypes = [ctypes.c_void_p]
+user32.SetCapture.restype = ctypes.c_void_p
+user32.ReleaseCapture.argtypes = []
+user32.ReleaseCapture.restype = wintypes.BOOL
 user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
                                 ctypes.c_int, ctypes.c_int, ctypes.c_uint]
 user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -156,7 +205,7 @@ class _LayeredSurface:
         self.old_bitmap = gdi32.SelectObject(self.mem_dc, self.bitmap)
         self.buffer = np.empty((height, width, 4), np.uint8)
 
-    def present(self, img, x, y, alpha=255):
+    def present(self, img, x, y, alpha=255, clickable=False):
         arr = np.asarray(img, dtype=np.uint8)
         a = arr[..., 3:4].astype(np.uint16)
         # RGBA -> 预乘 BGRA
@@ -173,9 +222,12 @@ class _LayeredSurface:
             if self.screen_dc:
                 user32.ReleaseDC(None, self.screen_dc)
             self.screen_dc = user32.GetDC(None)
-            ex = user32.GetWindowLongW(self.hwnd, -20)
-            user32.SetWindowLongW(self.hwnd, -20, ex & ~0x80000)
-            user32.SetWindowLongW(self.hwnd, -20, ex | 0x80000 | 0x20 | 0x08000000 | 0x80 | 0x8)
+            ex = user32.GetWindowLongW(self.hwnd, GWL_EXSTYLE)
+            user32.SetWindowLongW(self.hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED)
+            base_ex = (ex & ~WS_EX_TRANSPARENT) | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+            if not clickable:
+                base_ex |= WS_EX_TRANSPARENT
+            user32.SetWindowLongW(self.hwnd, GWL_EXSTYLE, base_ex)
             user32.UpdateLayeredWindow(
                 self.hwnd, self.screen_dc, ctypes.byref(wintypes.POINT(int(x), int(y))),
                 ctypes.byref(wintypes.SIZE(self.width, self.height)), self.mem_dc,
@@ -197,8 +249,8 @@ class RecordingOverlay:
         self._thread.start()
 
     # ---- 线程安全的外部接口 ----
-    def recording(self, started_at):
-        self._events.put(('recording', started_at, ''))
+    def recording(self, started_at, on_stop=None):
+        self._events.put(('recording', started_at, on_stop))
 
     def processing(self, started_at):
         self._events.put(('processing', started_at, ''))
@@ -245,9 +297,23 @@ class RecordingOverlay:
         # 再重新开启，使窗口进入支持 UpdateLayeredWindow 的逐像素 Alpha 模式。
         user32.SetWindowLongW(self.hwnd, -20, style & ~0x80000)
         # 分层 + 点击穿透 + 不抢焦点 + 不出现在任务栏 + 置顶
-        user32.SetWindowLongW(self.hwnd, -20,
-                              style | 0x80000 | 0x20 | 0x08000000 | 0x80 | 0x8)
+        user32.SetWindowLongW(self.hwnd, GWL_EXSTYLE,
+                              style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST)
         user32.ShowWindow(self.hwnd, 0)
+
+        # 子类化顶层窗口过程：仅在悬浮球免按住模式下响应右侧「停止」按钮点击，且绝不抢占原活动窗口焦点
+        self._clickable = False
+        self._stop_cb = None
+        self._stop_hover = False
+        self._stop_pressed = False
+        self._old_wndproc = None
+        self._wndproc_ref = _WNDPROC(self._wndproc)
+        try:
+            self._old_wndproc = _set_wndproc_fn(
+                self.hwnd, GWLP_WNDPROC, ctypes.cast(self._wndproc_ref, ctypes.c_void_p)
+            )
+        except Exception:
+            logger.exception('注册 RecordingOverlay 窗口消息钩子失败')
 
         try:
             dpi = user32.GetDpiForWindow(ctypes.c_void_p(self.hwnd)) or 96
@@ -264,8 +330,91 @@ class RecordingOverlay:
         self.last_tick = time.monotonic()
         self.root.after(15, self._tick)
         self.root.mainloop()
+        if self._old_wndproc and self.hwnd:
+            try:
+                _set_wndproc_fn(self.hwnd, GWLP_WNDPROC, self._old_wndproc)
+            except Exception:
+                pass
         self.surface.close()
         self.root = None
+
+    def _set_clickable(self, clickable: bool):
+        """切换窗口是否接收鼠标点击（仅在悬浮球免按住录音时关闭点击穿透，平时完全穿透）"""
+        clickable = bool(clickable)
+        if clickable == self._clickable:
+            return
+        self._clickable = clickable
+        if not clickable:
+            self._stop_hover = False
+            self._stop_pressed = False
+        if not getattr(self, 'hwnd', None):
+            return
+        ex = user32.GetWindowLongW(self.hwnd, GWL_EXSTYLE)
+        if clickable:
+            new_ex = (ex & ~WS_EX_TRANSPARENT) | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+        else:
+            new_ex = ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+        if new_ex != ex:
+            user32.SetWindowLongW(self.hwnd, GWL_EXSTYLE, new_ex)
+
+    def _hit_stop_btn(self, lx: int, ly: int) -> bool:
+        """判断窗口局部坐标 (lx, ly) 是否落在右侧「停止」按钮点击热区内"""
+        if not (self._stop_cb is not None and self.phase == 'recording'):
+            return False
+        return math.hypot(lx - self.stop_cx, ly - self.stop_cy) <= self.stop_hit_r
+
+    def _trigger_stop_cb(self):
+        """点击右侧「停止」按钮后立即结束录音并恢复点击穿透"""
+        cb = self._stop_cb
+        self._stop_cb = None
+        self._stop_hover = False
+        self._stop_pressed = False
+        self._set_clickable(False)
+        if cb:
+            threading.Thread(target=cb, daemon=True).start()
+
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        if msg == WM_MOUSEACTIVATE:
+            # 关键：点击停止按钮时绝不激活窗口，保持原输入框光标焦点
+            return MA_NOACTIVATE
+
+        if msg == WM_SETCURSOR and self._clickable:
+            cur_id = IDC_HAND if self._stop_hover else IDC_ARROW
+            user32.SetCursor(user32.LoadCursorW(None, ctypes.c_void_p(cur_id)))
+            return 1
+
+        if msg == WM_MOUSEMOVE and self._clickable:
+            lx = ctypes.c_short(lparam & 0xFFFF).value
+            ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+            self._stop_hover = self._hit_stop_btn(lx, ly)
+            return 0
+
+        if msg == WM_LBUTTONDOWN and self._clickable:
+            lx = ctypes.c_short(lparam & 0xFFFF).value
+            ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+            if self._hit_stop_btn(lx, ly):
+                self._stop_pressed = True
+                self._stop_hover = True
+                user32.SetCapture(hwnd)
+            return 0
+
+        if msg == WM_LBUTTONUP and self._clickable:
+            if self._stop_pressed:
+                self._stop_pressed = False
+                user32.ReleaseCapture()
+                lx = ctypes.c_short(lparam & 0xFFFF).value
+                ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+                # 稍微放宽松手判定容差，防止轻微手抖导致点击无效
+                if math.hypot(lx - self.stop_cx, ly - self.stop_cy) <= (self.stop_hit_r + 8 * self.s):
+                    self._trigger_stop_cb()
+            return 0
+
+        if msg == WM_CAPTURECHANGED:
+            self._stop_pressed = False
+
+        if self._old_wndproc:
+            return user32.CallWindowProcW(self._old_wndproc, hwnd, msg, wparam, lparam)
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     # ---------------------------------------------------- 资源预渲染
     def _build_assets(self):
@@ -283,11 +432,17 @@ class RecordingOverlay:
         self.text_x = self.m + self.orb_box + int(4 * s)
         self.tpad = int(14 * s)
         self.orb_r = 19 * s
+        # 右侧「停止」按钮几何中心（与左侧麦克风球完全左右镜像对称）
+        self.stop_box_x = self.m + self.cap_w - self.orb_box
+        self.stop_cx = self.stop_box_x + self.orb_box / 2.0
+        self.stop_cy = self.m + self.cap_h / 2.0
+        self.stop_hit_r = self.orb_r + 6 * s
 
         self.capsule_mask = self._capsule_mask(4)
         self.body = self._make_body()
         self.glows = {k: self._make_glow(*v) for k, v in THEMES.items()}
         self.orbs = {k: self._make_orb(k) for k in THEMES}
+        self.stop_orb = self._make_stop_orb()
 
         fade_w = int(40 * s)
         w = self.text_w + 2 * self.tpad
@@ -387,10 +542,57 @@ class RecordingOverlay:
                                 radius=lw / 2, fill=white)
         return img.resize((self.orb_box, self.orb_box), Image.LANCZOS)
 
+    def _make_stop_orb(self):
+        """预渲染右侧 3D 绯红发光「停止」按钮（与左侧麦克风球同源光学高光着色）"""
+        s, ss = self.s, 4
+        box = self.orb_box * ss
+        r = self.orb_r * ss
+        c = box / 2.0
+        c1, c2 = STOP_BTN_COLORS
+
+        yy, xx = np.mgrid[0:box, 0:box].astype(np.float32)
+        t = np.clip(((xx - c + r) + (yy - c + r)) / (4 * r), 0, 1)[..., None]
+        rgb = np.asarray(c1, np.float32) * (1 - t) + np.asarray(c2, np.float32) * t
+        arr = np.zeros((box, box, 4), np.uint8)
+        arr[..., :3] = rgb.astype(np.uint8)
+        mask = Image.new('L', (box, box), 0)
+        ImageDraw.Draw(mask).ellipse((c - r, c - r, c + r, c + r), fill=255)
+        arr[..., 3] = np.asarray(mask)
+        img = Image.fromarray(arr, 'RGBA')
+
+        # 顶部弧形玻璃高光
+        hl = Image.new('RGBA', (box, box), (255, 255, 255, 0))
+        hm = Image.new('L', (box, box), 0)
+        ImageDraw.Draw(hm).ellipse((c - r * 0.72, c - r * 0.92, c + r * 0.72, c - r * 0.05),
+                                   fill=52)
+        hl.putalpha(ImageChops.multiply(hm.filter(ImageFilter.GaussianBlur(r * 0.12)), mask))
+        img = Image.alpha_composite(img, hl)
+
+        # 中心圆角正方形停止图标 (⏹) + 柔和内发光
+        glyph_big = Image.new('RGBA', (box, box), (0, 0, 0, 0))
+        d = ImageDraw.Draw(glyph_big)
+        half = r * 0.36
+        rad = r * 0.115
+        d.rounded_rectangle((c - half, c - half, c + half, c + half),
+                            radius=int(round(rad)), fill=(255, 255, 255, 255))
+
+        orb_small = img.resize((self.orb_box, self.orb_box), Image.LANCZOS)
+        glyph_small = glyph_big.resize((self.orb_box, self.orb_box), Image.LANCZOS)
+        glow_a = glyph_small.getchannel('A').filter(ImageFilter.GaussianBlur(2.0 * s))
+        glow_a = glow_a.point(lambda v: int(v * 0.42))
+        glyph_glow = Image.new('RGBA', (self.orb_box, self.orb_box), (255, 255, 255, 0))
+        glyph_glow.putalpha(glow_a)
+        orb_small = Image.alpha_composite(orb_small, glyph_glow)
+        return Image.alpha_composite(orb_small, glyph_small)
+
     # ---------------------------------------------------- 状态
     def _reset_session(self, session):
         self.session = session
         self.phase = 'idle'
+        self._stop_cb = None
+        self._stop_hover = False
+        self._stop_pressed = False
+        self._set_clickable(False)
         self.target = ''          # 目标字幕（已对齐合并的全部文本）
         self.cum = [0.0]          # 每个字的累计 x 坐标
         self.n = 0                # 已"打"出来的字数
@@ -493,6 +695,8 @@ class RecordingOverlay:
                 if kind == 'recording':
                     self._reset_session(started_at)
                     self.phase = 'recording'
+                    self._stop_cb = value if callable(value) else None
+                    self._set_clickable(self._stop_cb is not None)
                     self.placeholder = '正在聆听…'
                     self.theme_at = now
                     self._level_in = 0.0
@@ -519,15 +723,21 @@ class RecordingOverlay:
                     continue
                 if kind == 'cancel':
                     self.phase = 'idle'
+                    self._stop_cb = None
+                    self._set_clickable(False)
                     self._begin_hide(now)
                 elif kind == 'processing':
                     self.phase = 'processing'
+                    self._stop_cb = None
+                    self._set_clickable(False)
                     self._level_in = 0.0
                     self._set_theme('processing', now)
                     self.placeholder = '正在识别…'
                     self.hide_at = now + 15.0  # 兜底超时，防止服务端断连或丢任务时悬浮窗永久卡死在桌面上
                 elif kind == 'error':
                     self.phase = 'done'
+                    self._stop_cb = None
+                    self._set_clickable(False)
                     self._set_theme('error', now)
                     self._set_target('')
                     self.placeholder = value
@@ -541,6 +751,8 @@ class RecordingOverlay:
                     self._set_target(self._merge(value))
                 elif kind == 'final':
                     self.phase = 'done'
+                    self._stop_cb = None
+                    self._set_clickable(False)
                     self._set_theme('done', now)
                     if value:
                         self.hide_at = 0.0
@@ -594,7 +806,14 @@ class RecordingOverlay:
             self.hide_from = None
             self.phase = 'idle'
             self.session = None
+            self._stop_cb = None
+            self._set_clickable(False)
             user32.ShowWindow(self.hwnd, 0)
+        elif self._clickable and self.visible and self.phase == 'recording':
+            # 实时校验鼠标是否离开停止按钮区域（防止鼠标快速滑出窗口时残留 hover 高亮）
+            pt = wintypes.POINT()
+            if user32.GetCursorPos(ctypes.byref(pt)):
+                self._stop_hover = self._hit_stop_btn(int(pt.x - self.pos_x), int(pt.y - self.pos_y))
 
     # ---------------------------------------------------- 绘制
     def _theme_colors(self, now):
@@ -609,7 +828,10 @@ class RecordingOverlay:
         else:
             p = _ease_out((now - self.show_at) / 0.24)
         frame = self._render(now)
-        self.surface.present(frame, self.pos_x, self.pos_y + (1 - p) * 14 * self.s, 255 * p)
+        self.surface.present(
+            frame, self.pos_x, self.pos_y + (1 - p) * 14 * self.s, 255 * p,
+            clickable=self._clickable,
+        )
 
     def _render(self, now):
         s = self.s
@@ -627,11 +849,76 @@ class RecordingOverlay:
         frame.alpha_composite(_scale_alpha(self.glows[self.theme], glow_k * t))
         frame.alpha_composite(self.body)
         frame.alpha_composite(self._render_orb(now, t, c1, c2), (self.m, self.m))
-        frame.alpha_composite(self._render_bars(now, c1, c2),
-                              (self.m + self.cap_w - self.bars_w, self.m))
+        if self.phase == 'recording' and self._stop_cb is not None:
+            frame.alpha_composite(self._render_stop_btn(now), (self.stop_box_x, self.m))
+        else:
+            frame.alpha_composite(self._render_bars(now, c1, c2),
+                                  (self.m + self.cap_w - self.bars_w, self.m))
         frame.alpha_composite(self._render_text(now, c1),
                               (self.text_x - self.tpad, self.m))
         return frame
+
+    def _render_stop_btn(self, now):
+        """绘制悬浮球免按住模式下右侧可点击的 3D 绯红「停止」按钮（含声波呼吸光晕、脉冲环与悬停反馈）"""
+        ss, s = 3, self.s
+        box = self.orb_box
+        c, r = box * ss / 2.0, self.orb_r * ss
+        c1, _ = STOP_BTN_COLORS
+        c2 = STOP_RING_C2
+        breath = 0.5 + 0.5 * math.sin(now * 4.2)
+        energy = max(self.lvl, 0.28 + 0.32 * breath)
+
+        halo = Image.new('RGBA', (box * ss, box * ss), (0, 0, 0, 0))
+        d = ImageDraw.Draw(halo)
+
+        # 1. 随音量与悬停响应的内光晕
+        rr = r + ((4.5 if self._stop_hover else 2.2) + 6.0 * energy) * s * ss
+        alpha_h = int((95 if self._stop_hover else 45) + 90 * energy)
+        d.ellipse((c - rr, c - rr, c + rr, c + rr), fill=c1 + (min(210, alpha_h),))
+
+        # 2. 周期性柔和扩散水波纹
+        ph = (now % 1.6) / 1.6
+        rip_r = r + ph * 10.5 * s * ss
+        rip_a = int((210 if self._stop_hover else 155) * (1.0 - ph))
+        if rip_a > 6:
+            d.ellipse(
+                (c - rip_r, c - rip_r, c + rip_r, c + rip_r),
+                outline=c2 + (rip_a,),
+                width=max(1, int(1.6 * s * ss)),
+            )
+
+        # 3. 鼠标悬停时叠加清晰亮白珊瑚光环，明确提示“点击即可停止”
+        if self._stop_hover:
+            ring_r = r + 2.6 * s * ss
+            d.ellipse(
+                (c - ring_r, c - ring_r, c + ring_r, c + ring_r),
+                outline=(255, 225, 232, 230),
+                width=max(2, int(1.8 * s * ss)),
+            )
+
+        halo = halo.resize((box, box), Image.LANCZOS)
+
+        # 4. 3D 绯红核心球（按压微缩 / 悬停微放大 / 随声波轻微呼吸）
+        orb = self.stop_orb
+        if self._stop_pressed:
+            k = 0.91
+        elif self._stop_hover:
+            k = 1.07
+        else:
+            k = 1.0 + 0.045 * energy
+        if abs(k - 1.0) > 0.005:
+            size = int(round(box * k)) | 1
+            big = orb.resize((size, size), Image.BICUBIC)
+            off = (box - size) // 2
+            scaled = Image.new('RGBA', (box, box), (0, 0, 0, 0))
+            if off < 0:
+                scaled.alpha_composite(big.crop((-off, -off, -off + box, -off + box)), (0, 0))
+            else:
+                scaled.alpha_composite(big, (off, off))
+            orb = scaled
+
+        halo.alpha_composite(orb)
+        return halo
 
     def _render_orb(self, now, t, c1, c2):
         ss, s = 3, self.s

@@ -64,6 +64,8 @@ class ShortcutTask:
 
         # 录音状态动画
         self._status = Status('开始录音', spinner='point')
+        # 仅在免按住悬浮球模式下注入：用于底部流式字幕条右侧点击「停止」按钮直接结束识别
+        self.overlay_stop_cb = None
 
     @property
     def state(self) -> ClientState:
@@ -100,7 +102,7 @@ class ShortcutTask:
                 self._overlay_timer = None
             self.overlay_shown = True
 
-        self.app.overlay.recording(target_time)
+        self.app.overlay.recording(target_time, on_stop=self.overlay_stop_cb)
 
     def launch(self) -> None:
         """启动录音任务"""

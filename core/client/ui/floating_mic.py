@@ -310,6 +310,7 @@ class FloatingMicButton:
             enabled=True,
         )
         self._task = ShortcutTask(self.app, self._shortcut_cfg)
+        self._task.overlay_stop_cb = self.stop_recording
 
         self.hwnd: Optional[int] = None
         self._thread: Optional[threading.Thread] = None
@@ -732,20 +733,31 @@ class FloatingMicButton:
             pass
         return 0.0
 
+    def stop_recording(self) -> None:
+        """立即结束当前录音（供悬浮球再次点击或底部字幕条右侧停止按钮共同调用）"""
+        if not self.app or not hasattr(self.app, "shortcut"):
+            return
+        if not self._is_recording():
+            return
+
+        def _stop_all():
+            if self._task.is_recording:
+                self._task.finish()
+            for t in list(getattr(self.app.shortcut, "tasks", {}).values()):
+                if t.is_recording:
+                    t.finish()
+
+        self.app.shortcut._submit_action(_stop_all)
+        if self.hwnd:
+            user32.PostMessageW(self.hwnd, WM_APP_REDRAW, 0, 0)
+
     def toggle_recording(self) -> None:
         """左键轻点悬浮按钮：未录音 -> 立即开始录音；录音中 -> 立即停止并输出结果"""
         if not self.app or not hasattr(self.app, "shortcut"):
             return
 
         if self._is_recording():
-            def _stop_all():
-                if self._task.is_recording:
-                    self._task.finish()
-                for t in list(getattr(self.app.shortcut, "tasks", {}).values()):
-                    if t.is_recording:
-                        t.finish()
-
-            self.app.shortcut._submit_action(_stop_all)
+            self.stop_recording()
         else:
             def _start_floating():
                 if not self._is_recording():
@@ -753,8 +765,8 @@ class FloatingMicButton:
 
             self.app.shortcut._submit_action(_start_floating)
 
-        if self.hwnd:
-            user32.PostMessageW(self.hwnd, WM_APP_REDRAW, 0, 0)
+            if self.hwnd:
+                user32.PostMessageW(self.hwnd, WM_APP_REDRAW, 0, 0)
 
     # ── 视觉渲染（与 RecordingOverlay 同源科幻流体毛玻璃质感）──────
     def render_preview_frame(
